@@ -66,9 +66,6 @@ func garminToIntervals() (int, error) {
 	if err != nil {
 		return 500, fmt.Errorf("get daily sleep: %w", err)
 	}
-	if len(sleepResponse) == 0 {
-		return 500, errors.New("get daily sleep: no sleep data returned")
-	}
 
 	dailySummaryResponse, err := garminClient.GetDailySummary(yesterday, yesterday)
 	if err != nil {
@@ -85,6 +82,12 @@ func garminToIntervals() (int, error) {
 		return 500, fmt.Errorf("get hrv: %w", err)
 	}
 
+	if len(sleepResponse) == 0 && len(dailySummaryResponse) == 0 &&
+		len(weightResponse) == 0 && len(hrvResponse) == 0 {
+		fmt.Printf("no Garmin wellness data returned for %v\n", yesterday.Format("2006-01-02"))
+		return 200, nil
+	}
+
 	fmt.Printf("get intervals wellness record for %v\n", yesterday.Format("2006-01-02"))
 	intervalsClient := intervals.NewIntervalsClient(intervals.APIURL, intervalsApiKey, intervalsAthleteID)
 	wellness, err := intervalsClient.GetWellnessRecord(yesterday)
@@ -93,41 +96,67 @@ func garminToIntervals() (int, error) {
 	}
 
 	fmt.Println("updating intervals wellness record...")
-	stressAvg := connect.GarminStressToIntervalsStress(dailySummaryResponse[0].Stress.AverageLevel)
-	err = intervalsClient.UpdateWellnessRecord(intervals.WellnessRecord{
-		ID: wellness.ID,
-		// body battery
-		BodyBatteryMin: ptr.Int(dailySummaryResponse[0].BodyBattery.MinValue),
-		BodyBatteryMax: ptr.Int(dailySummaryResponse[0].BodyBattery.MaxValue),
-		// sleep
-		SleepLightTimeSeconds: ptr.Int(sleepResponse[0].LightSleepSeconds),
-		SleepDeepTimeSeconds:  ptr.Int(sleepResponse[0].DeepSleepSeconds),
-		SleepRemTimeSeconds:   ptr.Int(sleepResponse[0].RemSleepSeconds),
-		SleepAwakeTimeSeconds: ptr.Int(sleepResponse[0].AwakeSleepSeconds),
-		SleepNeedMinutes:      ptr.Int(sleepResponse[0].SleepNeed.ActualMinutes),
-		SleepQuality:          connect.GarminSleepQualityToIntervalsSleepQuality(sleepResponse[0].SleepScores.Overall.Qaulifier),
-		SleepScore:            ptr.Float(float64(sleepResponse[0].SleepScores.Overall.Value)),
-		Respiration:           ptr.Float(sleepResponse[0].AverageRespiration),
-		// stress
-		Stress:              &stressAvg,
-		RestStressSeconds:   ptr.Int(dailySummaryResponse[0].Stress.RestDurationInMillis / 1000),
-		LowStressSeconds:    ptr.Int(dailySummaryResponse[0].Stress.LowStressDurationInMillis / 1000),
-		MediumStressSeconds: ptr.Int(dailySummaryResponse[0].Stress.MediumStressDurationInMillis / 1000),
-		HighStressSeconds:   ptr.Int(dailySummaryResponse[0].Stress.HighStressDurationInMillis / 1000),
-		// weight
-		BodyFat:    ptr.Float(weightResponse[0].LatestWeight.BodyFat),
-		MuscleMass: ptr.Float(weightResponse[0].LatestWeight.MuscleMassInGrams / 1000),
-		// intentionally excluding weight - already synced natively by intervals
-		// Weight:     ptr.Float(weightResponse[0].LatestWeight.WeightInGrams / 1000),
-		// heart
-		RestingHr:        ptr.Int(int(math.Round(dailySummaryResponse[0].HeartRate.RestingValue))),
-		HrvRmssd:         ptr.Float(hrvResponse[0].LastNightAvg),
-		OxygenSaturation: ptr.Float(sleepResponse[0].AverageSpo2),
-	})
+	err = intervalsClient.UpdateWellnessRecord(buildGarminWellnessRecord(
+		wellness.ID,
+		sleepResponse,
+		dailySummaryResponse,
+		weightResponse,
+		hrvResponse,
+	))
 
 	if err != nil {
 		return 500, err
 	}
 
 	return 200, nil
+}
+
+// buildGarminWellnessRecord builds an Intervals WellnessRecord from Garmin wellness data.
+func buildGarminWellnessRecord(
+	id intervals.WellnessRecordID,
+	sleepResponse []garmin.DailySleepResponse,
+	dailySummaryResponse []garmin.DailySummaryData,
+	weightResponse []garmin.DailyWeightSummary,
+	hrvResponse []garmin.HrvSummary,
+) intervals.WellnessRecord {
+	record := intervals.WellnessRecord{ID: id}
+
+	if len(sleepResponse) > 0 {
+		sleep := sleepResponse[0]
+		record.SleepLightTimeSeconds = ptr.Int(sleep.LightSleepSeconds)
+		record.SleepDeepTimeSeconds = ptr.Int(sleep.DeepSleepSeconds)
+		record.SleepRemTimeSeconds = ptr.Int(sleep.RemSleepSeconds)
+		record.SleepAwakeTimeSeconds = ptr.Int(sleep.AwakeSleepSeconds)
+		record.SleepNeedMinutes = ptr.Int(sleep.SleepNeed.ActualMinutes)
+		record.SleepQuality = connect.GarminSleepQualityToIntervalsSleepQuality(sleep.SleepScores.Overall.Qaulifier)
+		record.SleepScore = ptr.Float(float64(sleep.SleepScores.Overall.Value))
+		record.Respiration = ptr.Float(sleep.AverageRespiration)
+		record.OxygenSaturation = ptr.Float(sleep.AverageSpo2)
+	}
+
+	if len(dailySummaryResponse) > 0 {
+		summary := dailySummaryResponse[0]
+		stressAvg := connect.GarminStressToIntervalsStress(summary.Stress.AverageLevel)
+		record.BodyBatteryMin = ptr.Int(summary.BodyBattery.MinValue)
+		record.BodyBatteryMax = ptr.Int(summary.BodyBattery.MaxValue)
+		record.Stress = &stressAvg
+		record.RestStressSeconds = ptr.Int(summary.Stress.RestDurationInMillis / 1000)
+		record.LowStressSeconds = ptr.Int(summary.Stress.LowStressDurationInMillis / 1000)
+		record.MediumStressSeconds = ptr.Int(summary.Stress.MediumStressDurationInMillis / 1000)
+		record.HighStressSeconds = ptr.Int(summary.Stress.HighStressDurationInMillis / 1000)
+		record.RestingHr = ptr.Int(int(math.Round(summary.HeartRate.RestingValue)))
+	}
+
+	if len(weightResponse) > 0 {
+		weight := weightResponse[0].LatestWeight
+		record.BodyFat = ptr.Float(weight.BodyFat)
+		record.MuscleMass = ptr.Float(weight.MuscleMassInGrams / 1000)
+		// Weight is intentionally excluded; it is already synced natively by Intervals.
+	}
+
+	if len(hrvResponse) > 0 {
+		record.HrvRmssd = ptr.Float(hrvResponse[0].LastNightAvg)
+	}
+
+	return record
 }
