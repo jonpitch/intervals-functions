@@ -6,8 +6,10 @@ import (
 	"intervals-functions/utils/connect"
 	"intervals-functions/utils/format"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 )
 
@@ -204,21 +206,62 @@ func requestToken(apiKey string) (string, error) {
 	}
 	req.Header.Set("Authorization", "ApiKey "+apiKey)
 
+	startedAt := time.Now()
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
+		log.Printf(
+			"Garmin token request failed: started_at=%s elapsed=%s url=%s transport_error=%q",
+			startedAt.UTC().Format(time.RFC3339Nano),
+			time.Since(startedAt),
+			req.URL,
+			err,
+		)
 		return "", fmt.Errorf("send Garmin token request: %w", err)
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
+		logGarminTokenResponseFailure(startedAt, resp, nil, err)
 		return "", fmt.Errorf("read Garmin token response: %w", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		logGarminTokenResponseFailure(startedAt, resp, body, nil)
 		return "", fmt.Errorf("Garmin token request returned status %s", resp.Status)
 	}
 
 	return string(body), nil
+}
+
+func logGarminTokenResponseFailure(startedAt time.Time, resp *http.Response, body []byte, readErr error) {
+	const maxBodyPreview = 512
+	bodyPreview := body
+	bodyTruncated := len(bodyPreview) > maxBodyPreview
+	if bodyTruncated {
+		bodyPreview = bodyPreview[:maxBodyPreview]
+	}
+
+	header := func(name string) string {
+		return resp.Header.Get(name)
+	}
+
+	log.Printf(
+		"Garmin token request failed: started_at=%s elapsed=%s status=%q server=%q via=%q retry_after=%q content_type=%q request_id=%q amzn_request_id=%q amz_cf_id=%q cf_ray=%q response_body_preview=%q response_body_truncated=%t response_body_read_error=%q",
+		startedAt.UTC().Format(time.RFC3339Nano),
+		time.Since(startedAt),
+		resp.Status,
+		header("Server"),
+		header("Via"),
+		header("Retry-After"),
+		header("Content-Type"),
+		header("X-Request-Id"),
+		header("X-Amzn-RequestId"),
+		header("X-Amz-Cf-Id"),
+		header("CF-Ray"),
+		strings.ToValidUTF8(string(bodyPreview), "\uFFFD"),
+		bodyTruncated,
+		readErr,
+	)
 }
 
 // get is a generic function to make a GET request to the Garmin API
